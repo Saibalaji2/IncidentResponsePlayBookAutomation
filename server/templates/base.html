@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>SOAR - Alerts Dashboard</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body{font-family:Inter,Segoe UI,Arial;background:#f6f8fa;margin:0;padding:20px}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+    .card{background:white;padding:12px;border-radius:8px;box-shadow:0 1px 4px rgba(15,15,15,0.08);margin-bottom:10px}
+    .title{font-size:18px;font-weight:600}
+    .muted{color:#666;font-size:13px}
+    .btn{display:inline-block;padding:8px 12px;border-radius:6px;text-decoration:none;background:#0b5fff;color:white}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:8px;border-bottom:1px solid #eee;text-align:left}
+    .sev-high{color:#b00020;font-weight:700}
+    .sev-med{color:#d97706}
+    .sev-low{color:#0b5fff}
+    .small{font-size:12px;color:#666}
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="title">SOAR — Alerts Dashboard</div>
+      <div class="muted">Host: <span id="host">TESTHOST</span></div>
+    </div>
+    <div>
+      <a class="btn" id="refresh">Refresh</a>
+    </div>
+  </header>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div><strong>Recent Alerts</strong> <span class="small" id="lastUpdated"></span></div>
+      <div class="small">Auto refresh every 5s</div>
+    </div>
+    <div id="alertsContainer"></div>
+  </div>
+
+<script>
+const SERVER = 'http://localhost:8000' // change to your server if needed
+
+async function fetchAlerts(){
+  try{
+    const r = await fetch(SERVER + '/alerts');
+    if(!r.ok) throw new Error('bad response');
+    const data = await r.json();
+    renderAlerts(data || []);
+    document.getElementById('lastUpdated').innerText = 'updated ' + new Date().toLocaleTimeString();
+  }catch(e){
+    document.getElementById('alertsContainer').innerHTML = '<div class="small">Failed to load alerts: ' + e.message + '</div>';
+  }
+}
+
+function renderAlerts(alerts){
+  if(!alerts || alerts.length===0){
+    document.getElementById('alertsContainer').innerHTML = '<div class="small">No alerts</div>';
+    return;
+  }
+  let html = '<table><thead><tr><th>Time</th><th>Type</th><th>Severity</th><th>Description</th><th>Actions</th></tr></thead><tbody>';
+  for(const a of alerts){
+    const t = a.evidence && a.evidence.detected_at ? new Date(a.evidence.detected_at).toLocaleString() : '';
+    let sevClass = a.severity==='high' ? 'sev-high' : (a.severity==='medium' ? 'sev-med' : 'sev-low');
+    html += `<tr>
+      <td>${t}</td>
+      <td>${a.type}</td>
+      <td class="${sevClass}">${a.severity}</td>
+      <td>${a.description || ''}</td>
+      <td>
+        <button onclick='approve("${a.alert_id}")'>Approve</button>
+        <button onclick='dismiss("${a.alert_id}")'>Dismiss</button>
+      </td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  document.getElementById('alertsContainer').innerHTML = html;
+}
+
+async function approve(id){
+  // send approval to server (endpoint depends on your backend)
+  const payload = { alert_id: id, action: 'approve' };
+  await fetch(SERVER + '/alerts/approve', {method:'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+  alert('Sent approval for ' + id);
+}
+
+async function dismiss(id){
+  const payload = { alert_id: id, action: 'dismiss' };
+  await fetch(SERVER + '/alerts/dismiss', {method:'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+  alert('Dismissed ' + id);
+}
+
+document.getElementById('refresh').addEventListener('click', fetchAlerts);
+fetchAlerts();
+setInterval(fetchAlerts, 5000);
+</script>
+</body>
+</html>

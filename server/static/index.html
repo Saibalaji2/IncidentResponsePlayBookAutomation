@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SOAR Endpoint — Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <h1>SOAR Endpoint — Dashboard</h1>
+    <div class="controls">
+      <button id="btn-toggle-alerts">Pause Alerts</button>
+      <button id="btn-refresh">Refresh Now</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="alerts-section" class="card">
+      <h2>Recent Alerts</h2>
+      <div id="alerts-error" class="error"></div>
+      <ul id="alerts-list" class="list"></ul>
+    </section>
+
+    <section id="logs-section" class="card">
+      <h2>Recent Agent Logs</h2>
+      <div id="logs-error" class="error"></div>
+      <ul id="logs-list" class="list"></ul>
+    </section>
+
+    <section id="commands-section" class="card">
+      <h2>Commands / Executed Playbooks</h2>
+      <div id="commands-error" class="error"></div>
+      <ul id="commands-list" class="list"></ul>
+    </section>
+
+    <section id="details-section" class="card">
+      <h2>Selected Item</h2>
+      <pre id="details-pre">Click an alert or log to see details</pre>
+    </section>
+  </main>
+
+  <footer>Auto refresh every 5s — Data proxied from backend and agent logs</footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>

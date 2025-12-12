@@ -1,0 +1,18 @@
+{
+  "server_url": "http://localhost:8000",
+  "host_name": "TESTHOST",
+  "poll_interval_seconds": 5,
+  "ui_log_url": "http://127.0.0.1:9000/logs",
+  "events_fallback_path": "agent/events/sample_events.json",
+  "detection": {
+    "bruteforce": {
+      "window_seconds": 300,
+      "threshold": 10
+    },
+    "process_monitor": {
+      "suspicious_parents": ["winword.exe","excel.exe","outlook.exe"]
+    }
+  },
+  "playbook_path": "agent/playbooks",
+  "agent_api_key": "change_me_agent_key"
+}

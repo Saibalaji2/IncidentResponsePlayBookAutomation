@@ -1,0 +1,39 @@
+{
+  "isolate.ps1": {
+    "ok": false,
+    "returncode": 1,
+    "stdout": "",
+    "stderr": "E:\\minor project\\soar-endpoint\\agent\\playbooks\\isolate.ps1 : A parameter cannot be found that \nmatches parameter name 'WhatIf'.\n    + CategoryInfo          : InvalidArgument: (:) [isolate.ps1], ParentContainsErrorRecordExceptio \n   n\n    + FullyQualifiedErrorId : NamedParameterNotFound,isolate.ps1\n \n",
+    "duration": 0.47374415397644043,
+    "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\minor project\\soar-endpoint\\agent\\playbooks\\isolate.ps1 -WhatIf"
+  },
+  "block_ip.ps1": {
+    "ok": false,
+    "returncode": 2,
+    "stdout": "Missing ip argument\n",
+    "stderr": "",
+    "duration": 0.3545567989349365,
+    "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\minor project\\soar-endpoint\\agent\\playbooks\\block_ip.ps1 -TargetIp 10.0.0.1 -WhatIf"
+  },
+  "collect_artifacts.ps1": {
+    "ok": true,
+    "returncode": 0,
+    "stdout": "Artifacts collected to E:\\minor project\\soar-endpoint\\agent\\playbooks\\test_artifacts.zip\n",
+    "stderr": "",
+    "duration": 1.2449672222137451,
+    "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\minor project\\soar-endpoint\\agent\\playbooks\\collect_artifacts.ps1 -OutDir E:\\minor project\\soar-endpoint\\agent\\playbooks\\test_artifacts"
+  },
+  "collect_memory.ps1": {
+    "ok": false,
+    "error": "not found",
+    "file": "E:\\minor project\\soar-endpoint\\agent\\playbooks\\collect_memory.ps1"
+  },
+  "revert_isolation.ps1": {
+    "ok": true,
+    "returncode": 0,
+    "stdout": "Reverted isolation / removed SOAR firewall rules.\n",
+    "stderr": "",
+    "duration": 4.190793991088867,
+    "cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\minor project\\soar-endpoint\\agent\\playbooks\\revert_isolation.ps1 -WhatIf"
+  }
+}

@@ -1,0 +1,33 @@
+﻿<!-- server/templates/approve_email.html -->
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>SOAR Approval</title>
+  </head>
+  <body style="font-family: Arial, sans-serif; line-height:1.4; color:#111;">
+    <h3 style="margin-bottom:6px;">SOAR Alert — Approval Required</h3>
+
+    <p><strong>Host:</strong> {{ host }}</p>
+    <p><strong>Type:</strong> {{ atype }}</p>
+    <p><strong>Summary:</strong> {{ desc }}</p>
+
+    <p style="margin-top:18px;">
+      <a href="{{ approve_url }}"
+         style="display:inline-block;padding:12px 18px;background:#007BFF;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">
+        YES — Run recommended playbook
+      </a>
+    </p>
+
+    <p style="margin-top:12px;color:#333;">
+      If the button above does not open automatically on your device, copy & paste the following URL into a browser on the server machine:
+    </p>
+
+    <p style="word-break:break-all;background:#f5f5f5;padding:10px;border-radius:4px;color:#222;">
+      <a href="{{ approve_url }}" style="color:#007BFF;text-decoration:underline;">{{ approve_url }}</a>
+    </p>
+
+    <p style="color:#666;margin-top:14px;">If you did not expect this email, do not click the button and contact your SOC team.</p>
+  </body>
+</html>
+
