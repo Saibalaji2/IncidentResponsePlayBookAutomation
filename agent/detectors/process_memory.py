@@ -1,75 +1,118 @@
-# agent/detectors/process_memory.py
 """
-Process memory detector: when an event references a ProcessId, check its current RSS/private memory via psutil
-and raise alert if above threshold_mb.
+ProcessMemoryDetector
 
-Requires psutil package (pip install psutil). If psutil is not available, detector is a no-op.
+Uses psutil (optional) to check RSS memory for processes.
+Triggered on Sysmon EventID 1 (Process Create).
+
+If psutil is not installed, the detector does nothing.
 """
 
-import logging
+from __future__ import annotations
+
 import time
-
-LOG = logging.getLogger("agent.detectors.process_memory")
-LOG.setLevel(logging.DEBUG)
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from typing import Any, Dict, List
 
 try:
-    import psutil
-    PSUTIL_AVAILABLE = True
+    import psutil  # type: ignore
 except Exception:
-    PSUTIL_AVAILABLE = False
-    LOG.debug("psutil not available; process_memory detector will be disabled")
+    psutil = None  # type: ignore
 
-def _parse_sysmon_data(ev):
-    if ev.get("data"):
-        return ev.get("data")
-    xml = ev.get("xml") or ""
-    if not xml:
-        return {}
-    out = {}
+
+def _as_dict(v: Any) -> Dict[str, Any]:
+    return v if isinstance(v, dict) else {}
+
+
+def _parse_eventdata_from_xml(xml_text: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not xml_text:
+        return out
     try:
-        import re
-        for m in re.finditer(r"<Data Name='([^']+)'>(.*?)</Data>", xml, flags=re.DOTALL):
-            out[m.group(1)] = m.group(2)
+        root = ET.fromstring(xml_text)
     except Exception:
-        LOG.debug("xml parse fallback failed")
+        return out
+
+    def local(tag: str) -> str:
+        return tag.split("}")[-1] if "}" in tag else tag
+
+    for ed in root.iter():
+        if local(ed.tag) != "EventData":
+            continue
+        for data_el in ed:
+            if local(data_el.tag) != "Data":
+                continue
+            name = data_el.attrib.get("Name") or ""
+            value = (data_el.text or "").strip()
+            if name:
+                out[name] = value
+        break
     return out
 
-class ProcessMemoryDetector:
-    def __init__(self, threshold_mb=200):
-        self.threshold_mb = threshold_mb
 
-    def process_event(self, ev):
-        alerts = []
-        if not PSUTIL_AVAILABLE:
-            return alerts
+def _get_field(ev: Dict[str, Any], *names: str) -> str:
+    data = _as_dict(ev.get("data"))
+    for n in names:
+        if n in data and str(data[n]).strip():
+            return str(data[n]).strip()
+
+    xml_fields = _parse_eventdata_from_xml(str(ev.get("xml") or ""))
+    for n in names:
+        if n in xml_fields and xml_fields[n].strip():
+            return xml_fields[n].strip()
+
+    lower_map = {k.lower(): str(v) for k, v in data.items()}
+    for n in names:
+        if n.lower() in lower_map and lower_map[n.lower()].strip():
+            return lower_map[n.lower()].strip()
+
+    lower_xml = {k.lower(): v for k, v in xml_fields.items()}
+    for n in names:
+        if n.lower() in lower_xml and lower_xml[n.lower()].strip():
+            return lower_xml[n.lower()].strip()
+
+    return ""
+
+
+@dataclass
+class ProcessMemoryDetector:
+    threshold_mb: int = 200
+
+    def detect(self, ev: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if psutil is None:
+            return []
+
+        if str(ev.get("event_id") or "") != "1":
+            return []
+
+        pid_s = _get_field(ev, "ProcessId", "ProcessID")
+        image = _get_field(ev, "Image")
+
         try:
-            data = _parse_sysmon_data(ev)
-            pid = data.get("ProcessId") or data.get("ProcessId".lower()) or ev.get("process_id") or ev.get("pid")
-            if not pid:
-                # no pid in event
-                return alerts
-            try:
-                pid = int(pid)
-            except Exception:
-                return alerts
-            try:
-                p = psutil.Process(pid)
-                mem = p.memory_info().rss  # bytes
-                mem_mb = mem / 1024.0 / 1024.0
-                LOG.debug("[memdet] pid=%s mem_mb=%.1f threshold_mb=%s", pid, mem_mb, self.threshold_mb)
-                if mem_mb >= self.threshold_mb:
-                    alert = {
-                        "alert_id": f"mem_high_{pid}_{int(time.time())}",
-                        "type": "high_memory_process",
-                        "severity": "medium",
-                        "description": f"Process {pid} using {int(mem_mb)} MB RAM (threshold {self.threshold_mb} MB)",
-                        "evidence": {"pid": pid, "mem_mb": mem_mb, "image": getattr(p, "exe", lambda: "")()}
-                    }
-                    alerts.append(alert)
-            except psutil.NoSuchProcess:
-                LOG.debug("process %s no longer exists", pid)
-            except Exception:
-                LOG.exception("psutil read error")
+            pid = int(pid_s)
         except Exception:
-            LOG.exception("process_memory error")
-        return alerts
+            return []
+
+        try:
+            p = psutil.Process(pid)
+            mem_mb = p.memory_info().rss / (1024 * 1024)
+        except Exception:
+            return []
+
+        if mem_mb < float(self.threshold_mb):
+            return []
+
+        ts = int(time.time())
+        return [{
+            "alert_id": f"mem_high_{pid}_{ts}",
+            "type": "high_memory_process",
+            "severity": "medium",
+            "description": f"High memory process: pid={pid} mem_mb={mem_mb:.1f} image={image}",
+            "evidence": {
+                "pid": pid,
+                "mem_mb": round(mem_mb, 1),
+                "image": image,
+                "detected_at": ev.get("timecreated"),
+                "event_id": ev.get("event_id"),
+            },
+        }]

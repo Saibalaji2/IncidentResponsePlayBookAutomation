@@ -1,170 +1,164 @@
 # server/ui_bridge.py
-"""
-UI Bridge for SOAR Endpoint.
-- API endpoints first (so they are not shadowed)
-- Static served from /static
-- Index served at /
-"""
-import logging
-import json
-from pathlib import Path
-from collections import deque
-from threading import Lock
-from typing import Optional, Dict, Any
+from __future__ import annotations
 
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
+import time
+from typing import Any, Dict, List, Optional
+
+import requests
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-import httpx
 
-ROOT = Path(__file__).resolve().parent
-STATIC_DIR = ROOT / "static"
-CONFIG_PATH = ROOT / "config_ui.json"
+BACKEND_URL = "http://127.0.0.1:8000"
+STATIC_DIR = "server/static"
 
-# config
-DEFAULT_BACKEND = "http://127.0.0.1:8000"
-_backend_url = DEFAULT_BACKEND
-if CONFIG_PATH.exists():
+LOG_BUFFER_LIMIT = 2000
+LOGS: List[Dict[str, Any]] = []
+
+app = FastAPI(title="SOAR UI Bridge", version="3.1")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _backend_get(path: str, params: Optional[dict] = None, expect_json: bool = True):
+    url = f"{BACKEND_URL}{path}"
     try:
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        _backend_url = cfg.get("backend_url", DEFAULT_BACKEND)
-    except Exception:
-        pass
-
-# logging
-logger = logging.getLogger("ui_bridge")
-logger.setLevel(logging.INFO)
-handler = logging.StreamHandler()
-handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-logger.addHandler(handler)
-
-app = FastAPI(title="SOAR UI Bridge")
-
-# ---- in-memory stores (thread-safe) ----
-LOG_LIMIT = 2000
-_alert_limit = 800
-_cmd_limit = 500
-
-_logs = deque(maxlen=LOG_LIMIT)
-_logs_lock = Lock()
-
-_alert_cache = deque(maxlen=_alert_limit)
-_alert_lock = Lock()
-
-_commands_cache = deque(maxlen=_cmd_limit)
-_commands_lock = Lock()
-
-def push_log(entry: Dict[str, Any]):
-    with _logs_lock:
-        _logs.appendleft(entry)
-
-def push_alert_cache(a: Dict[str, Any]):
-    with _alert_lock:
-        _alert_cache.appendleft(a)
-
-def push_command_cache(c: Dict[str, Any]):
-    with _commands_lock:
-        _commands_cache.appendleft(c)
-
-async def proxy_get(path: str, params: Optional[dict] = None):
-    url = _backend_url.rstrip("/") + "/" + path.lstrip("/")
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        try:
-            r = await client.get(url, params=params)
-            r.raise_for_status()
+        r = requests.get(url, params=params, timeout=8)
+        r.raise_for_status()
+        if expect_json:
             return r.json()
-        except httpx.HTTPStatusError as e:
-            logger.warning("proxy_get status error %s -> %s", url, e)
-            raise HTTPException(status_code=502, detail=str(e))
-        except Exception as e:
-            logger.exception("proxy_get exception %s -> %s", url, e)
-            raise HTTPException(status_code=502, detail=str(e))
+        return r.text
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Backend GET failed: {e}")
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Backend returned non-JSON")
 
-# ---- API routes (defined BEFORE static mount) ----
 
-@app.on_event("startup")
-async def startup():
-    logger.info("UI bridge startup: backend=%s static_dir=%s", _backend_url, STATIC_DIR)
-
-@app.post("/logs")
-async def ingest_log(req: Request):
-    """
-    Agent posts JSON logs here.
-    Normalises to {time, level, logger, message, raw}
-    """
+def _backend_post(path: str, json_body: Optional[dict] = None, params: Optional[dict] = None):
+    url = f"{BACKEND_URL}{path}"
     try:
-        body = await req.json()
-    except Exception:
-        raw = (await req.body()).decode("utf-8", errors="ignore")
-        body = {"raw": raw}
-    entry = {
-        "time": body.get("time") or body.get("timestamp") or __import__("datetime").datetime.utcnow().isoformat() + "Z",
-        "level": body.get("level") or "INFO",
-        "logger": body.get("logger") or body.get("name") or "agent",
-        "message": body.get("message") or body.get("msg") or str(body.get("raw", "")),
-        "raw": body
-    }
-    push_log(entry)
-    logger.debug("ingest_log: %s %s", entry["level"], (entry["message"] or "")[:120])
-    return JSONResponse({"status": "stored", "ok": True})
+        r = requests.post(url, params=params, json=json_body, timeout=12)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        # try to surface backend JSON error if any
+        try:
+            return {"ok": False, "detail": r.json()}  # type: ignore[name-defined]
+        except Exception:
+            raise HTTPException(status_code=502, detail=f"Backend POST failed: {e}")
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Backend returned non-JSON")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    with open(f"{STATIC_DIR}/index.html", "r", encoding="utf-8") as f:
+        return f.read()
+
+
+# ---------- HEALTH ----------
+@app.get("/api/health")
+def health():
+    detail: Dict[str, Any] = {"backend": BACKEND_URL}
+    try:
+        _ = _backend_get("/settings")
+        detail["backend_ok"] = True
+    except Exception as e:
+        detail["backend_ok"] = False
+        detail["backend_error"] = str(e)
+    return {"bridge_ok": True, "backend_ok": detail.get("backend_ok", False), "detail": detail}
+
+
+# ---------- SETTINGS ----------
+@app.get("/api/settings")
+def get_settings():
+    return _backend_get("/settings")
+
+
+@app.post("/api/settings")
+async def update_settings(req: Request):
+    body = await req.json()
+    return _backend_post("/settings", json_body=body)
+
+
+# ---------- ALERTS ----------
+@app.get("/api/alerts")
+def get_alerts(limit: int = 200, offset: int = 0, host: str = "", status: str = "", alert_type: str = ""):
+    params = {"limit": limit, "offset": offset}
+    if host:
+        params["host"] = host
+    if status:
+        params["status"] = status
+    if alert_type:
+        params["alert_type"] = alert_type
+    return _backend_get("/alerts", params=params)
+
+
+@app.post("/api/alerts/{alert_id}/label")
+async def label_alert(alert_id: str, req: Request):
+    body = await req.json()
+    return _backend_post(f"/alerts/{alert_id}/label", json_body=body)
+
+
+@app.post("/api/alerts/{alert_id}/close")
+def close_alert(alert_id: str):
+    return _backend_post(f"/alerts/{alert_id}/label", json_body={"label": "closed"})
+
+
+# ✅ backend /approve returns HTML, not JSON
+@app.get("/api/approve", response_class=HTMLResponse)
+def approve_token(token: str):
+    html = _backend_get("/approve", params={"token": token}, expect_json=False)
+    return HTMLResponse(content=html)
+
+
+# ---------- COMMANDS ----------
+@app.get("/api/commands")
+def get_commands(host: str = ""):
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
+    return _backend_get("/commands", params={"host": host})
+
+
+# ---------- LOGS ----------
+@app.post("/logs")
+async def ingest_logs(req: Request):
+    body = await req.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid log payload")
+
+    body.setdefault("received_at", time.time())
+    LOGS.append(body)
+    if len(LOGS) > LOG_BUFFER_LIMIT:
+        del LOGS[: len(LOGS) - LOG_BUFFER_LIMIT]
+    return {"ok": True}
+
 
 @app.get("/api/logs")
-async def get_logs(limit: int = 200):
-    with _logs_lock:
-        data = list(_logs)[:limit]
-    return JSONResponse({"logs": data, "count": len(data)})
+def get_logs(limit: int = 200, host: str = ""):
+    raw = LOGS[-limit:]
 
-@app.get("/api/alerts")
-async def api_alerts():
-    # try several backend endpoints
-    tried = []
-    endpoints = ["/api/alerts", "/alerts", "/events", "/alerts?host=TESTHOST", "/api/alerts?host=TESTHOST"]
-    for ep in endpoints:
-        tried.append(_backend_url.rstrip("/") + ep)
-        try:
-            data = await proxy_get(ep)
-            # cache alerts if present
-            if isinstance(data, dict) and data.get("alerts"):
-                for a in data["alerts"][:50]:
-                    push_alert_cache(a)
-            return JSONResponse({"source": ep, "data": data})
-        except HTTPException:
-            continue
-    with _alert_lock:
-        cached = list(_alert_cache)
-    return JSONResponse({"detail": "no alerts found", "tried": tried, "cached_count": len(cached), "cached": cached})
+    # Normalize to what UI expects: time, level, logger, host, msg
+    items: List[Dict[str, Any]] = []
+    for x in raw:
+        d = dict(x)
 
-@app.get("/api/commands")
-async def api_commands():
-    tried = []
-    endpoints = ["/api/commands", "/commands", "/commands?host=TESTHOST", "/api/commands?host=TESTHOST"]
-    for ep in endpoints:
-        tried.append(_backend_url.rstrip("/") + ep)
-        try:
-            data = await proxy_get(ep)
-            if isinstance(data, dict) and data.get("commands"):
-                for c in data["commands"][:50]:
-                    push_command_cache(c)
-            return JSONResponse({"source": ep, "data": data})
-        except HTTPException:
-            continue
-    with _commands_lock:
-        cached = list(_commands_cache)
-    return JSONResponse({"detail": "no commands found", "tried": tried, "cached_count": len(cached), "cached": cached})
+        # msg alias
+        if "msg" not in d:
+            d["msg"] = d.get("message") or d.get("msg") or d.get("text") or ""
 
-@app.get("/health")
-async def health():
-    return {"ok": True, "backend": _backend_url}
+        # time alias (if some logger uses timestamp)
+        if "time" not in d and "timestamp" in d:
+            d["time"] = d.get("timestamp")
 
-# Explicit index route
-@app.get("/", response_class=HTMLResponse)
-async def index():
-    idx = STATIC_DIR / "index.html"
-    if idx.exists():
-        return FileResponse(str(idx))
-    return HTMLResponse("<h1>UI static index not found</h1>", status_code=404)
+        # host alias
+        if "host" not in d and "hostname" in d:
+            d["host"] = d.get("hostname")
 
-# ---- Now mount static UNDER /static (not root) ----
-if not STATIC_DIR.exists():
-    STATIC_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        items.append(d)
+
+    # IMPORTANT: if UI filters by host but the log has no host, still show it
+    if host:
+        host_l = host.lower()
+        items = [x for x in items if (not x.get("host")) or str(x.get("host", "")).lower() == host_l]
+
+    return {"total": len(LOGS), "limit": limit, "items": items}

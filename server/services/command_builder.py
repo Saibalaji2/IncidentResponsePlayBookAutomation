@@ -1,6 +1,6 @@
 ﻿# server/services/command_builder.py
 import uuid
-from server.core.token_utils import make_token
+from server.core.tokens import make_token
 import os
 
 def build_command_for_approval(payload: dict):

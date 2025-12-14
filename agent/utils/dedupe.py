@@ -1,4 +1,16 @@
 # agent/utils/dedupe.py
+"""
+Persistent dedupe store.
+
+This prevents sending the same *pattern* repeatedly (reduces false positives / spam).
+
+Implementation:
+- Stores signature -> expiry epoch seconds in agent/data/seen_alerts.json
+- cleanup() runs on each read to remove expired entries
+"""
+
+from __future__ import annotations
+
 import json
 import time
 from pathlib import Path
@@ -7,52 +19,44 @@ from typing import Dict
 SEEN_PATH = Path(__file__).parent.parent / "data" / "seen_alerts.json"
 SEEN_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-# default TTL for seen signatures (seconds)
 DEFAULT_TTL = 60 * 60  # 1 hour
-
 
 def _load() -> Dict[str, float]:
     try:
         raw = SEEN_PATH.read_text(encoding="utf-8")
-        d = json.loads(raw)
-        # ensure dict vals are floats
-        return {k: float(v) for k, v in d.items()}
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            out: Dict[str, float] = {}
+            for k, v in data.items():
+                try:
+                    out[str(k)] = float(v)
+                except Exception:
+                    continue
+            return out
     except Exception:
-        return {}
+        pass
+    return {}
 
-
-def _save(d: Dict[str, float]):
+def _save(d: Dict[str, float]) -> None:
     try:
-        SEEN_PATH.write_text(json.dumps(d), encoding="utf-8")
+        SEEN_PATH.write_text(json.dumps(d, indent=2, sort_keys=True), encoding="utf-8")
     except Exception:
         pass
 
-
-def cleanup(d: Dict[str, float]):
+def cleanup(d: Dict[str, float]) -> Dict[str, float]:
     now = time.time()
-    removed = []
-    for k, v in list(d.items()):
-        if v <= now:
-            d.pop(k, None)
-            removed.append(k)
-    if removed:
-        _save(d)
-
+    expired = [k for k, exp in d.items() if exp <= now]
+    for k in expired:
+        d.pop(k, None)
+    return d
 
 def is_seen(sig: str) -> bool:
-    """
-    Return True if signature is recently seen (not expired).
-    """
     d = _load()
     cleanup(d)
     return sig in d
 
-
-def mark_seen(sig: str, ttl: int = DEFAULT_TTL):
-    """
-    Mark signature as seen for `ttl` seconds.
-    """
+def mark_seen(sig: str, ttl: int = DEFAULT_TTL) -> None:
     d = _load()
-    expiry = time.time() + ttl
-    d[sig] = expiry
+    cleanup(d)
+    d[str(sig)] = float(time.time() + int(ttl))
     _save(d)

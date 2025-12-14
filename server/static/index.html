@@ -2,45 +2,361 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>SOAR Endpoint — Dashboard</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SOAR Endpoint Dashboard</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <header>
-    <h1>SOAR Endpoint — Dashboard</h1>
-    <div class="controls">
-      <button id="btn-toggle-alerts">Pause Alerts</button>
-      <button id="btn-refresh">Refresh Now</button>
-    </div>
-  </header>
+  <div class="app">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">🛡️</div>
+        <div class="brand-text">
+          <div class="brand-title">SOAR Endpoint</div>
+          <div class="brand-subtitle">Alerts • Approvals • Response</div>
+        </div>
+      </div>
 
-  <main>
-    <section id="alerts-section" class="card">
-      <h2>Recent Alerts</h2>
-      <div id="alerts-error" class="error"></div>
-      <ul id="alerts-list" class="list"></ul>
-    </section>
+      <nav class="nav">
+        <button class="nav-btn active" data-view="alerts">
+          <span class="nav-ico">🚨</span>
+          <span class="nav-label">Alerts</span>
+        </button>
+        <button class="nav-btn" data-view="logs">
+          <span class="nav-ico">📜</span>
+          <span class="nav-label">Logs</span>
+        </button>
+        <button class="nav-btn" data-view="commands">
+          <span class="nav-ico">⚙️</span>
+          <span class="nav-label">Commands</span>
+        </button>
+        <button class="nav-btn" data-view="settings">
+          <span class="nav-ico">🧩</span>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
 
-    <section id="logs-section" class="card">
-      <h2>Recent Agent Logs</h2>
-      <div id="logs-error" class="error"></div>
-      <ul id="logs-list" class="list"></ul>
-    </section>
+      <div class="sidebar-footer">
+        <div class="tiny">
+          UI Bridge: <span id="bridgeStatus" class="pill gray">checking…</span>
+        </div>
+        <div class="tiny">
+          Backend: <span id="backendStatus" class="pill gray">checking…</span>
+        </div>
+      </div>
+    </aside>
 
-    <section id="commands-section" class="card">
-      <h2>Commands / Executed Playbooks</h2>
-      <div id="commands-error" class="error"></div>
-      <ul id="commands-list" class="list"></ul>
-    </section>
+    <!-- Main -->
+    <main class="main">
+      <!-- Topbar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="page-title" id="pageTitle">Alerts</div>
+          <div class="page-hint" id="pageHint">Review, approve, and track alert response.</div>
+        </div>
 
-    <section id="details-section" class="card">
-      <h2>Selected Item</h2>
-      <pre id="details-pre">Click an alert or log to see details</pre>
-    </section>
-  </main>
+        <div class="topbar-right">
+          <div class="toggle">
+            <span class="toggle-label">Email</span>
+            <button id="emailToggle" class="toggle-btn" aria-label="Toggle email">
+              <span class="toggle-knob"></span>
+            </button>
+          </div>
 
-  <footer>Auto refresh every 5s — Data proxied from backend and agent logs</footer>
+          <button id="refreshBtn" class="btn secondary">Refresh</button>
+        </div>
+      </header>
+
+      <!-- Content -->
+      <section class="content">
+
+        <!-- Alerts View -->
+        <div class="view" id="view-alerts">
+          <div class="toolbar">
+            <div class="field">
+              <label>Host</label>
+              <input id="alertsHost" placeholder="e.g., TEST-PC" />
+            </div>
+            <div class="field">
+              <label>Status</label>
+              <select id="alertsStatus">
+                <option value="">All</option>
+                <option value="new">New</option>
+                <option value="triaged">Triaged</option>
+                <option value="approved">Approved</option>
+                <option value="suppressed">Suppressed</option>
+                <option value="closed">Closed</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Limit</label>
+              <select id="alertsLimit">
+                <option>50</option>
+                <option selected>200</option>
+                <option>500</option>
+                <option>1000</option>
+              </select>
+            </div>
+
+            <div class="spacer"></div>
+
+            <button id="alertsLoadBtn" class="btn primary">Load Alerts</button>
+          </div>
+
+          <div class="grid">
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">Alerts</div>
+                <div class="card-actions">
+                  <span id="alertsCount" class="pill gray">0</span>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="table" id="alertsTable">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Severity</th>
+                      <th>Score</th>
+                      <th>Type</th>
+                      <th>Host</th>
+                      <th>Title</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="alertsTbody">
+                    <!-- rows injected -->
+                  </tbody>
+                </table>
+
+                <div id="alertsEmpty" class="empty">
+                  No alerts loaded. Click <b>Load Alerts</b>.
+                </div>
+              </div>
+            </div>
+
+            <div class="card details" id="alertDetailsCard">
+              <div class="card-head">
+                <div class="card-title">Alert Details</div>
+                <div class="card-actions">
+                  <span id="detailSeverity" class="pill gray">—</span>
+                  <span id="detailScore" class="pill gray">score: —</span>
+                </div>
+              </div>
+
+              <div class="details-body">
+                <div class="kv">
+                  <div class="k">ID</div>
+                  <div class="v mono" id="detailId">—</div>
+                </div>
+                <div class="kv">
+                  <div class="k">Host</div>
+                  <div class="v" id="detailHost">—</div>
+                </div>
+                <div class="kv">
+                  <div class="k">Type</div>
+                  <div class="v" id="detailType">—</div>
+                </div>
+                <div class="kv">
+                  <div class="k">Status</div>
+                  <div class="v" id="detailStatus">—</div>
+                </div>
+                <div class="kv">
+                  <div class="k">Created</div>
+                  <div class="v mono" id="detailTime">—</div>
+                </div>
+
+                <div class="hr"></div>
+
+                <div class="section-title">Description</div>
+                <div class="box" id="detailDesc">Select an alert to view details.</div>
+
+                <div class="section-title">Evidence</div>
+                <pre class="code" id="detailEvidence">{}</pre>
+
+                <div class="hr"></div>
+
+                <div class="section-title">Actions</div>
+                <div class="actions">
+                  <button id="approveBtn" class="btn primary" disabled>Approve Now</button>
+                  <button id="openApproveLinkBtn" class="btn secondary" disabled>Open Approval Link</button>
+                  <button id="markSuppressedBtn" class="btn warn" disabled>Mark Suppressed (False Positive)</button>
+                  <button id="markClosedBtn" class="btn secondary" disabled>Close</button>
+                </div>
+
+                <div class="tiny muted">
+                  Approve uses the token-based approval endpoint. Suppressed/Closed updates alert status.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Logs View -->
+        <div class="view hidden" id="view-logs">
+          <div class="toolbar">
+            <div class="field">
+              <label>Host</label>
+              <input id="logsHost" placeholder="optional filter e.g., TEST-PC" />
+            </div>
+            <div class="field">
+              <label>Limit</label>
+              <select id="logsLimit">
+                <option>100</option>
+                <option selected>200</option>
+                <option>500</option>
+                <option>1000</option>
+                <option>2000</option>
+              </select>
+            </div>
+
+            <div class="spacer"></div>
+
+            <div class="toggle small">
+              <span class="toggle-label">Auto Refresh</span>
+              <button id="logsAutoToggle" class="toggle-btn" aria-label="Toggle logs auto refresh">
+                <span class="toggle-knob"></span>
+              </button>
+            </div>
+
+            <button id="logsLoadBtn" class="btn primary">Load Logs</button>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">Agent Logs</div>
+              <div class="card-actions">
+                <span id="logsCount" class="pill gray">0</span>
+              </div>
+            </div>
+
+            <div class="log-list" id="logsList"></div>
+
+            <div id="logsEmpty" class="empty">
+              No logs yet. Agent should POST logs to <b>/logs</b> on port 9000.
+            </div>
+          </div>
+        </div>
+
+        <!-- Commands View -->
+        <div class="view hidden" id="view-commands">
+          <div class="toolbar">
+            <div class="field">
+              <label>Host</label>
+              <input id="cmdHost" placeholder="e.g., TEST-PC" />
+            </div>
+
+            <div class="spacer"></div>
+
+            <button id="cmdFetchBtn" class="btn primary">Fetch Commands (Manual)</button>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">Commands</div>
+              <div class="card-actions">
+                <span id="cmdCount" class="pill gray">0</span>
+              </div>
+            </div>
+
+            <div class="tiny muted pad">
+              Note: your backend <span class="mono">/commands?host=...</span> marks pending commands as delivered.
+              For safety, this UI fetch is <b>manual</b> (no auto refresh).
+            </div>
+
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Host</th>
+                    <th>Action</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                    <th>Delivered</th>
+                    <th>Executed</th>
+                  </tr>
+                </thead>
+                <tbody id="cmdTbody"></tbody>
+              </table>
+              <div id="cmdEmpty" class="empty">
+                No commands loaded. Enter host and click <b>Fetch Commands</b>.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Settings View -->
+        <div class="view hidden" id="view-settings">
+          <div class="grid single">
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">Settings</div>
+                <div class="card-actions">
+                  <span class="pill gray" id="settingsState">—</span>
+                </div>
+              </div>
+
+              <div class="settings">
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Email notifications</div>
+                    <div class="tiny muted">Turn approval emails ON/OFF</div>
+                  </div>
+                  <div class="setting-control">
+                    <button id="emailToggle2" class="toggle-btn" aria-label="Toggle email">
+                      <span class="toggle-knob"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Email threshold (score)</div>
+                    <div class="tiny muted">Only alerts with score ≥ threshold will send email.</div>
+                  </div>
+                  <div class="setting-control">
+                    <input id="thresholdInput" type="number" min="0" max="100" step="1" class="num" />
+                    <button id="saveThresholdBtn" class="btn secondary">Save</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-title">Cooldown seconds</div>
+                    <div class="tiny muted">Minimum time between emails for the same correlation key.</div>
+                  </div>
+                  <div class="setting-control">
+                    <input id="cooldownInput" type="number" min="0" max="86400" step="1" class="num" />
+                    <button id="saveCooldownBtn" class="btn secondary">Save</button>
+                  </div>
+                </div>
+
+                <div class="hr"></div>
+
+                <div class="tiny muted">
+                  Advanced suppression allowlists and ML confidence tuning will be added in the next phase (optional).
+                </div>
+
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </section>
+
+      <footer class="footer">
+        <div class="tiny muted">
+          UI served from <span class="mono">:9000</span>. Alerts/Approve proxied via UI bridge.
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

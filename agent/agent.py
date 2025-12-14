@@ -1,382 +1,492 @@
-# agent/agent.py
 """
-Main agent loop with robust logging (console + HTTP UI bridge) and verbose debug output.
-Drop-in replacement for your existing agent/agent.py. Back up original before replacing.
+SOAR Endpoint Agent (Windows)
+
+- Reads Sysmon/Security events (SysmonReader if available, otherwise EventReader fallback)
+- Runs detectors -> alerts
+- Deduplicates alerts (seen_cache OR dedupe fallback)
+- Sends alerts to backend (/alerts)
+- Polls backend for commands (/commands?host=...) and executes PS1 playbooks
+- Reports playbook results back to backend (/commands/<id>/report)
+- Optionally streams logs to UI bridge (/logs) if configured
+
+Written to be BACKWARD-COMPATIBLE with multiple versions of your project and avoid:
+- SysmonReader(... poll_interval=...) unexpected keyword
+- ProcessMonitorDetector(...) takes no arguments
+- is_seen(... ttl_seconds=...) unexpected keyword
+- Missing python playbook modules (we execute PS1 playbooks instead)
 """
 
-import time
+from __future__ import annotations
+
 import json
-import os
-import threading
-import subprocess
-import sys
-import hashlib
 import logging
-import logging.handlers
-from datetime import datetime
+import os
+import platform
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
-# --------------------------------------------------------------------
-# Flexible imports so this works in BOTH modes
-# --------------------------------------------------------------------
 try:
-    from agent.utils.http_client import send_alert, poll_commands, post_report
-    from agent.utils.event_reader import EventReader
-    from agent.detectors.brute_force import BruteForceDetector
-    from agent.detectors.process_monitor import ProcessMonitorDetector
-    from agent.detectors.malware_watch import MalwareWatchDetector
-    from agent.detectors.process_memory import ProcessMemoryDetector
-    from agent.utils.dedupe import is_seen, mark_seen
-except ImportError:
-    CUR_DIR = Path(__file__).parent
-    if str(CUR_DIR) not in sys.path:
-        sys.path.insert(0, str(CUR_DIR))
-    from utils.http_client import send_alert, poll_commands, post_report
-    from utils.event_reader import EventReader
-    from detectors.brute_force import BruteForceDetector
-    from detectors.process_monitor import ProcessMonitorDetector
-    from detectors.malware_watch import MalwareWatchDetector
-    from detectors.process_memory import ProcessMemoryDetector
-    from utils.dedupe import is_seen, mark_seen
+    import inspect
+except Exception:  # pragma: no cover
+    inspect = None  # type: ignore
 
-# --------------------------------------------------------------------
+
+# -----------------------------
 # Config
-# --------------------------------------------------------------------
-BASE_DIR = Path(__file__).parent
-CONFIG_PATH = BASE_DIR / "config.json"
+# -----------------------------
 
-if not CONFIG_PATH.exists():
-    raise FileNotFoundError(f"Missing config.json at {CONFIG_PATH}")
+@dataclass
+class AgentConfig:
+    backend_url: str = "http://127.0.0.1:8000"
+    api_key: str = ""
+    host: str = "TESTHOST"
 
-with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-    CONFIG = json.load(f)
+    detection_poll_seconds: float = 5.0
+    commands_poll_seconds: float = 2.0
 
-SERVER_URL = CONFIG.get("server_url", "http://localhost:8000")
-HOSTNAME = CONFIG.get("host_name", "TESTHOST")
-POLL_INTERVAL = CONFIG.get("poll_interval_seconds", 5)
-EVENTS_FALLBACK = CONFIG.get("events_fallback_path", str(BASE_DIR / "events" / "sample_events.json"))
-UI_LOG_URL = CONFIG.get("ui_log_url", "http://127.0.0.1:9000/logs")  # where to post handler logs
+    dedupe_enabled: bool = True
+    dedupe_ttl_seconds: int = 300
 
-# detectors config
-brute_cfg = CONFIG.get("detection", {}).get("bruteforce", {})
-process_cfg = CONFIG.get("detection", {}).get("process_monitor", {})
-mem_cfg = CONFIG.get("detection", {}).get("process_memory", {})
+    ui_log_url: Optional[str] = None
+    detectors: Dict[str, Any] = None  # type: ignore
+    playbook_dir: Optional[str] = None
 
-brute_detector = BruteForceDetector(window_seconds=brute_cfg.get("window_seconds", 300),
-                                    threshold=brute_cfg.get("threshold", 10))
-process_detector = ProcessMonitorDetector(suspicious_parents=process_cfg.get("suspicious_parents", []))
-malware_detector = MalwareWatchDetector()
-process_memory_detector = ProcessMemoryDetector(threshold_mb=mem_cfg.get("threshold_mb", 200))
-
-event_reader = EventReader(fallback_path=EVENTS_FALLBACK)
-
-# --------------------------------------------------------------------
-# Logging setup (console + HTTP -> UI bridge)
-# --------------------------------------------------------------------
-logger = logging.getLogger("agent")
-logger.setLevel(logging.DEBUG)
-
-# console handler
-ch = logging.StreamHandler(sys.stdout)
-ch.setLevel(logging.DEBUG)
-fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-ch.setFormatter(fmt)
-logger.addHandler(ch)
-
-# HTTP log handler that posts JSON to the UI bridge endpoint
-class RetryHTTPHandler(logging.handlers.HTTPHandler):
-    def __init__(self, host, url, method="POST", timeout=3):
-        super().__init__(host, url, method=method)
-        self.timeout = timeout
-
-    def mapLogRecord(self, record):
-        # Build JSON payload: include message, level, logger, time and extra if present
-        payload = {
-            "time": datetime.utcnow().isoformat() + "Z",
-            "level": record.levelname,
-            "logger": record.name,
-            "message": record.getMessage(),
-            "module": record.module,
-            "line": getattr(record, "lineno", None),
-        }
-        # include any record.args or extra fields if dict
-        if isinstance(record.args, dict):
-            payload["extra"] = record.args
-        return payload
-
-    def emit(self, record):
-        import requests
-        data = self.mapLogRecord(record)
-        headers = {"Content-Type": "application/json"}
-        # try with small retry loop
-        for attempt in range(1, 4):
+    @staticmethod
+    def from_file(path: Path) -> "AgentConfig":
+        cfg = AgentConfig()
+        if path.exists():
             try:
-                requests.post(f"http://{self.host}{self.url}", json=data, timeout=self.timeout, headers=headers)
-                return
-            except Exception as e:
-                # on failure, sleep briefly and retry; but avoid spamming
-                try:
-                    msg = f"HTTPLogHandler attempt {attempt} failed: {e}"
-                    # write to console handler to make sure we see it locally
-                    sys.stdout.write(msg + "\n")
-                except Exception:
-                    pass
-                time.sleep(0.3 * attempt)
-        # give up silently after 3 attempts
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                raw = {}
+        else:
+            raw = {}
 
-# parse host+path from UI_LOG_URL (expected http://host:port/path)
-try:
-    from urllib.parse import urlparse
-    p = urlparse(UI_LOG_URL)
-    http_host = p.netloc
-    http_path = p.path
-    http_handler = RetryHTTPHandler(http_host, http_path)
-    http_handler.setLevel(logging.INFO)
-    http_handler.setFormatter(fmt)
-    logger.addHandler(http_handler)
-    logger.info("HTTPLogHandler attached -> %s", UI_LOG_URL)
-except Exception as e:
-    logger.exception("Failed to attach HTTPLogHandler: %s", e)
+        cfg.backend_url = str(
+            os.environ.get("SOAR_BACKEND_URL")
+            or raw.get("server_url")
+            or raw.get("backend_url")
+            or cfg.backend_url
+        ).rstrip("/")
 
-# --------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------
-def event_signature(ev: dict) -> str:
-    for k in ("record_id", "EventRecordID", "RecordId", "EventRecordId"):
-        if ev.get(k):
-            return str(ev.get(k))
-    keys = ["event_id", "timecreated", "id", "xml", "message"]
-    m = hashlib.sha1()
+        cfg.api_key = str(os.environ.get("SOAR_API_KEY") or raw.get("api_key") or cfg.api_key)
+
+        cfg.host = str(
+            os.environ.get("SOAR_HOST")
+            or raw.get("host_name")
+            or raw.get("host")
+            or platform.node()
+            or cfg.host
+        )
+
+        cfg.detection_poll_seconds = float(
+            raw.get("poll_interval_seconds", raw.get("poll_interval", cfg.detection_poll_seconds))
+        )
+        cfg.commands_poll_seconds = float(raw.get("commands_poll_seconds", cfg.commands_poll_seconds))
+
+        dedupe_raw = raw.get("dedupe", {}) if isinstance(raw.get("dedupe", {}), dict) else {}
+        cfg.dedupe_enabled = bool(dedupe_raw.get("enabled", True))
+        cfg.dedupe_ttl_seconds = int(dedupe_raw.get("ttl_seconds", dedupe_raw.get("ttl", cfg.dedupe_ttl_seconds)))
+
+        cfg.ui_log_url = os.environ.get("SOAR_UI_LOG_URL") or raw.get("ui_log_url") or raw.get("ui_log_endpoint")
+
+        cfg.detectors = raw.get("detectors", {}) if isinstance(raw.get("detectors", {}), dict) else {}
+        cfg.playbook_dir = raw.get("playbook_dir")
+        return cfg
+
+
+# -----------------------------
+# Logging
+# -----------------------------
+
+def setup_logging(level: str = "INFO") -> None:
+    lvl = getattr(logging, level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=lvl,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+
+class _SafeHTTPLogHandler(logging.Handler):
+    """Optional log streamer to UI bridge. Never breaks agent if it fails."""
+
+    def __init__(self, url: str, api_key: str = "", timeout: float = 2.0) -> None:
+        super().__init__()
+        self.url = url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+        try:
+            import requests  # type: ignore
+            self._requests = requests
+        except Exception:
+            self._requests = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self._requests:
+            return
+        try:
+            msg = self.format(record)
+            payload = {"ts": time.time(), "level": record.levelname, "message": msg, "logger": record.name}
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["x-api-key"] = self.api_key
+            self._requests.post(self.url, json=payload, headers=headers, timeout=self.timeout)
+        except Exception:
+            return
+
+
+# -----------------------------
+# Compatibility helpers
+# -----------------------------
+
+def _call_compat(fn, *args, **kwargs):
+    """Call a function while gracefully ignoring unexpected kwargs."""
+    if inspect is None:
+        return fn(*args, **kwargs)
     try:
-        minimal = {k: ev.get(k) for k in keys if ev.get(k) is not None}
-        m.update(json.dumps(minimal, sort_keys=True, default=str).encode("utf-8"))
-        return m.hexdigest()
+        sig = inspect.signature(fn)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return fn(*args, **filtered)
     except Exception:
-        return hashlib.sha1(json.dumps(ev, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        return fn(*args, **kwargs)
 
-# small helper to dump safe preview of dict
-def preview_dict(d: dict, max_chars: int = 200) -> dict:
-    out = {}
-    for k, v in d.items():
-        s = repr(v)
-        out[k] = (s[:max_chars] + "...") if len(s) > max_chars else s
-    return out
 
-# --------------------------------------------------------------------
-# Detection loop (verbose logging)
-# --------------------------------------------------------------------
-def detection_loop():
-    logger.info("starting detection loop")
-    last_heartbeat = time.time()
+def _construct_reader(cfg: AgentConfig):
+    """Build SysmonReader if available, otherwise EventReader fallback."""
+    try:
+        from agent.utils.sysmon_reader import SysmonReader  # type: ignore
+
+        kwargs = {
+            "poll_interval": cfg.detection_poll_seconds,
+            "poll_interval_seconds": cfg.detection_poll_seconds,
+            "poll": cfg.detection_poll_seconds,
+        }
+        reader = _call_compat(SysmonReader, **kwargs)
+        logging.info("Using SysmonReader (%s)", getattr(reader, "__class__", type(reader)).__name__)
+        return reader
+    except Exception as e:
+        logging.debug("SysmonReader not available or init failed: %s", e)
+
+    try:
+        from agent.utils.event_reader import EventReader  # type: ignore
+
+        kwargs = {
+            "poll_interval": cfg.detection_poll_seconds,
+            "poll_interval_seconds": cfg.detection_poll_seconds,
+            "poll": cfg.detection_poll_seconds,
+        }
+        reader = _call_compat(EventReader, **kwargs)
+        logging.info("Using EventReader (%s)", getattr(reader, "__class__", type(reader)).__name__)
+        return reader
+    except Exception as e:
+        logging.error("No event reader available. (%s)", e)
+        raise
+
+
+def _get_dedupe_functions():
+    """Return (is_seen, mark_seen) from seen_cache OR dedupe."""
+    try:
+        from agent.utils.seen_cache import is_seen, mark_seen  # type: ignore
+        return is_seen, mark_seen
+    except Exception:
+        pass
+
+    try:
+        from agent.utils.dedupe import is_seen, mark_seen  # type: ignore
+        return is_seen, mark_seen
+    except Exception as e:
+        logging.warning("No dedupe module found. Dedupe disabled. (%s)", e)
+
+        def _false(*_a, **_k):  # type: ignore
+            return False
+
+        def _noop(*_a, **_k):  # type: ignore
+            return None
+
+        return _false, _noop
+
+
+# -----------------------------
+# Detectors loading
+# -----------------------------
+
+def _init_detectors(cfg: AgentConfig):
+    dets = []
+
+    try:
+        from agent.detectors.brute_force import BruteForceDetector  # type: ignore
+        dets.append(BruteForceDetector())
+    except Exception as e:
+        logging.warning("BruteForceDetector not loaded: %s", e)
+
+    try:
+        from agent.detectors.process_monitor import ProcessMonitorDetector  # type: ignore
+        proc_cfg = cfg.detectors.get("process_monitor", {}) if cfg.detectors else {}
+        suspicious_parents = proc_cfg.get("suspicious_parents", [])
+        allowlist_names = proc_cfg.get("allowlist_process_names", [])
+        try:
+            dets.append(ProcessMonitorDetector(
+                suspicious_parents=suspicious_parents,
+                allowlist_process_names=allowlist_names
+            ))
+        except TypeError:
+            dets.append(ProcessMonitorDetector())
+    except Exception as e:
+        logging.warning("ProcessMonitorDetector not loaded: %s", e)
+
+    try:
+        from agent.detectors.malware_watch import MalwareWatchDetector  # type: ignore
+        mal_cfg = cfg.detectors.get("malware_watch", {}) if cfg.detectors else {}
+        try:
+            dets.append(MalwareWatchDetector(yara_rules_dir=mal_cfg.get("yara_rules_dir")))
+        except TypeError:
+            dets.append(MalwareWatchDetector())
+    except Exception as e:
+        logging.warning("MalwareWatchDetector not loaded: %s", e)
+
+    try:
+        from agent.detectors.process_memory import ProcessMemoryDetector  # type: ignore
+        mem_cfg = cfg.detectors.get("process_memory", {}) if cfg.detectors else {}
+        try:
+            dets.append(ProcessMemoryDetector(threshold_mb=int(mem_cfg.get("threshold_mb", 200))))
+        except TypeError:
+            dets.append(ProcessMemoryDetector())
+    except Exception as e:
+        logging.warning("ProcessMemoryDetector not loaded: %s", e)
+
+    logging.info("Detectors loaded: %s", [d.__class__.__name__ for d in dets])
+    return dets
+
+
+# -----------------------------
+# Playbooks (PS1 only)
+# -----------------------------
+
+def _playbook_path(cfg: AgentConfig, name: str) -> Path:
+    if cfg.playbook_dir:
+        base = Path(cfg.playbook_dir)
+    else:
+        base = Path(__file__).resolve().parent / "playbooks"
+    return base / name
+
+
+def _run_powershell(ps1: Path, args: List[str]) -> Tuple[bool, str]:
+    if not ps1.exists():
+        return False, f"playbook not found: {ps1}"
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1), *args]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        out = (p.stdout or "") + ("\n" + p.stderr if p.stderr else "")
+        return (p.returncode == 0), out.strip()
+    except Exception as e:
+        return False, f"playbook execution error: {e}"
+
+
+def execute_playbook(cfg: AgentConfig, action: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = (action or "").lower()
+    mapping = {
+        "isolate": "isolate.ps1",
+        "isolate_host": "isolate.ps1",
+        "dump_memory": "dump_memory.ps1",
+        "memory_dump": "dump_memory.ps1",
+    }
+    if action not in mapping:
+        return {"ok": False, "error": f"unknown action '{action}'", "action": action, "args": args}
+
+    ps1 = _playbook_path(cfg, mapping[action])
+    ps_args: List[str] = []
+    ok, output = _run_powershell(ps1, ps_args)
+    return {"ok": ok, "action": action, "playbook": str(ps1), "output": output, "args": args}
+
+
+# -----------------------------
+# Backend Client
+# -----------------------------
+
+def _make_client(cfg: AgentConfig):
+    from agent.utils.http_client import HttpClient  # type: ignore
+    return HttpClient(cfg.backend_url, api_key=cfg.api_key)
+
+
+def _normalize_alert_payload(cfg: AgentConfig, alert: Dict[str, Any]) -> Dict[str, Any]:
+    payload = dict(alert)
+
+    if "alert_id" not in payload and "id" in payload:
+        payload["alert_id"] = payload["id"]
+
+    if "type" not in payload and "alert_type" in payload:
+        payload["type"] = payload["alert_type"]
+
+    if "alert_type" not in payload and "type" in payload:
+        payload["alert_type"] = payload["type"]
+
+    payload.setdefault("host", cfg.host)
+    payload.setdefault("source", "sysmon")
+    payload.setdefault("created_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    payload.setdefault("alert_id", f"agent_{int(time.time())}")
+    payload.setdefault("type", payload.get("alert_type", "unknown"))
+    payload.setdefault("severity", payload.get("severity", "low"))
+    payload.setdefault("description", payload.get("description", payload.get("title", "alert")))
+    payload.setdefault("evidence", payload.get("evidence", {}))
+    payload.setdefault("score", payload.get("score", 50))
+    payload.setdefault("confidence", payload.get("confidence", 0.5))
+    return payload
+
+
+# -----------------------------
+# Core loops
+# -----------------------------
+
+def detection_loop(cfg: AgentConfig, reader, detectors, client) -> None:
+    is_seen, mark_seen = _get_dedupe_functions()
+    logging.info("Detection loop started (poll=%.2fs)", cfg.detection_poll_seconds)
+
     while True:
         try:
-            events = event_reader.read_new_events()
-            if not events:
-                # heartbeat log every 30s so UI shows agent alive
-                if time.time() - last_heartbeat > 30:
-                    logger.info("heartbeat: no new events (agent alive on %s)", HOSTNAME)
-                    last_heartbeat = time.time()
-                time.sleep(0.5)
-                continue
-
+            events = reader.read_events() if hasattr(reader, "read_events") else reader.read()
             for ev in events:
-                ev_id = ev.get("event_id") or ev.get("Id") or ev.get("id") or ev.get("EventID", "?")
-                src = ev.get("source") or ev.get("source_name") or "?"
-                t = ev.get("timecreated") or ev.get("TimeCreated") or "?"
-                logger.info("EVENT id=%s source=%s time=%s", ev_id, src, t)
-                # small key preview
-                try:
-                    keys_preview = preview_dict({k: ev.get(k) for k in list(ev.keys())[:8]})
-                    logger.debug("event keys preview: %s", keys_preview)
-                except Exception:
-                    logger.debug("event preview failed")
+                all_alerts: List[Dict[str, Any]] = []
 
-                alerts: List[Dict[str, Any]] = []
+                for det in detectors:
+                    try:
+                        res = det.detect(ev) if hasattr(det, "detect") else []
+                        if res:
+                            all_alerts.extend(res)
+                    except Exception as de:
+                        logging.exception("Detector %s failed: %s", det.__class__.__name__, de)
 
-                # brute force
-                try:
-                    a = brute_detector.process_event(ev) or []
-                    logger.debug("brute_detector returned %d alerts", len(a))
-                    alerts.extend(a)
-                except Exception as e:
-                    logger.exception("brute_detector exception: %s", e)
-
-                # process monitor
-                try:
-                    a = process_detector.process_event(ev) or []
-                    logger.debug("process_detector returned %d alerts", len(a))
-                    alerts.extend(a)
-                except Exception as e:
-                    logger.exception("process_detector exception: %s", e)
-
-                # malware watch
-                try:
-                    a = malware_detector.process_event(ev) or []
-                    logger.debug("malware_detector returned %d alerts", len(a))
-                    alerts.extend(a)
-                except Exception as e:
-                    logger.exception("malware_detector exception: %s", e)
-
-                # process memory detector (separate)
-                try:
-                    a = process_memory_detector.process_event(ev) or []
-                    logger.debug("process_memory_detector returned %d alerts", len(a))
-                    alerts.extend(a)
-                except Exception as e:
-                    logger.exception("process_memory_detector exception: %s", e)
-
-                if not alerts:
-                    logger.debug("no alerts generated for this event")
+                if not all_alerts:
                     continue
 
-                for alert in alerts:
+                for alert in all_alerts:
+                    if not isinstance(alert, dict):
+                        continue
+
+                    # signature for dedupe (keep simple + stable)
+                    evd = alert.get("evidence") if isinstance(alert.get("evidence"), dict) else {}
+                    signature = "|".join([
+                        str(cfg.host),
+                        str(alert.get("type", alert.get("alert_type", ""))),
+                        str(evd.get("image", "")),
+                        str(evd.get("filename", "")),
+                        str(alert.get("description", ""))[:80],
+                    ])
+
+                    if cfg.dedupe_enabled:
+                        # IMPORTANT: positional call (avoids keyword mismatch across versions)
+                        try:
+                            if is_seen(signature, cfg.dedupe_ttl_seconds):
+                                continue
+                        except TypeError:
+                            if is_seen(signature):
+                                continue
+
+                    payload = _normalize_alert_payload(cfg, alert)
                     try:
-                        if not isinstance(alert, dict):
-                            logger.warning("detector produced non-dict alert -> skip: %r", alert)
-                            continue
+                        resp = client.send_alert(payload)
+                        logging.info("ALERT sent id=%s type=%s resp=%s",
+                                     payload.get("alert_id"),
+                                     payload.get("type"),
+                                     getattr(resp, "get", lambda *_: "ok")("status", "received"))
+                    except Exception as se:
+                        logging.exception("send_alert failed: %s", se)
+                        continue
 
-                        alert['host'] = HOSTNAME
-                        alert.setdefault('evidence', {})
-                        alert['evidence'].setdefault('detected_at', datetime.utcnow().isoformat() + 'Z')
-
-                        ev_sig = event_signature(ev)
-                        sig = f"{ev_sig}:{alert.get('type')}"
-                        logger.debug("alert sig='%s' alert_id='%s' type='%s'", sig, alert.get('alert_id'), alert.get('type'))
-
+                    if cfg.dedupe_enabled:
                         try:
-                            seen = is_seen(sig)
-                            logger.debug("is_seen('%s') -> %s", sig, seen)
-                        except Exception as e:
-                            logger.exception("is_seen error: %s", e)
-                            seen = False
+                            mark_seen(signature)
+                        except Exception:
+                            pass
 
-                        if seen:
-                            logger.info("skipping alert (deduped): %s", sig)
-                            continue
+        except Exception:
+            logging.exception("Reader failed. Retrying...")
+            time.sleep(max(1.0, cfg.detection_poll_seconds))
 
-                        try:
-                            mark_seen(sig)
-                            logger.debug("mark_seen succeeded for %s", sig)
-                        except Exception as e:
-                            logger.exception("mark_seen error: %s", e)
 
-                        payload_preview = {
-                            "alert_id": alert.get("alert_id"),
-                            "type": alert.get("type"),
-                            "severity": alert.get("severity"),
-                            "description": alert.get("description"),
-                        }
-                        logger.info("sending alert: %s %s", alert.get("alert_id"), alert.get("type"))
-                        logger.debug("send_alert -> payload preview: %s", payload_preview)
+def commands_loop(cfg: AgentConfig, client) -> None:
+    logging.info("Commands loop started (poll=%.2fs)", cfg.commands_poll_seconds)
 
-                        try:
-                            send_alert(SERVER_URL, alert)
-                            logger.info("send_alert success for %s", alert.get("alert_id") or sig)
-                        except Exception as e:
-                            logger.exception("send_alert raised: %s", e)
-                            # try to continue
-                    except Exception as e:
-                        logger.exception("handling-one-alert error: %s", e)
-            # avoid busy loop
-            time.sleep(0.2)
-        except Exception as e:
-            logger.exception("detection loop error: %s", e)
-            time.sleep(2)
-
-# --------------------------------------------------------------------
-# Command loop
-# --------------------------------------------------------------------
-def execute_command(cmd: dict) -> dict:
-    action = cmd.get("action")
-    args = cmd.get("args", {}) or {}
-    playbook_dir = BASE_DIR / "playbooks"
-    result = {"status": "error", "action": action, "output": None}
-
-    try:
-        if action == "isolate":
-            pid = args.get("pid") or args.get("process_id")
-            image = args.get("image") or args.get("exe") or args.get("process_image")
-            script = playbook_dir / "isolate.ps1"
-            cmdline = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-            if pid:
-                cmdline += ["-pid", str(pid)]
-            elif image:
-                cmdline += ["-image", str(image)]
-            proc = subprocess.run(cmdline, capture_output=True, text=True)
-            result["status"] = "ok" if proc.returncode == 0 else "failed"
-            result["output"] = proc.stdout + proc.stderr
-
-        elif action == "block_ip":
-            ip = args.get("ip")
-            if not ip:
-                result["status"] = "failed"; result["output"] = "missing ip argument"
-            else:
-                script = playbook_dir / "block_ip.ps1"
-                cmdline = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), ip]
-                proc = subprocess.run(cmdline, capture_output=True, text=True)
-                result["status"] = "ok" if proc.returncode == 0 else "failed"
-                result["output"] = proc.stdout + proc.stderr
-
-        elif action == "collect_artifacts":
-            outdir = args.get("outdir", "")
-            script = playbook_dir / "collect_artifacts.ps1"
-            cmdline = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-            if outdir:
-                cmdline.append(outdir)
-            proc = subprocess.run(cmdline, capture_output=True, text=True)
-            result["status"] = "ok" if proc.returncode == 0 else "failed"
-            result["output"] = proc.stdout + proc.stderr
-
-        elif action == "revert_isolation":
-            script = playbook_dir / "revert_isolation.ps1"
-            cmdline = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-            proc = subprocess.run(cmdline, capture_output=True, text=True)
-            result["status"] = "ok" if proc.returncode == 0 else "failed"
-            result["output"] = proc.stdout + proc.stderr
-
-        else:
-            result["status"] = "unknown_action"; result["output"] = f"action {action} not supported"
-
-    except FileNotFoundError as e:
-        result["status"] = "failed"; result["output"] = f"playbook not found: {e}"
-    except Exception as e:
-        result["status"] = "failed"; result["output"] = str(e)
-
-    logger.info("executed command %s -> status=%s", cmd.get("id"), result.get("status"))
-    if result.get("output"):
-        logger.debug("playbook output: %s", (result.get("output") or "")[:2000])
-    return result
-
-def command_loop():
-    logger.info("starting command poll loop server=%s host=%s", SERVER_URL, HOSTNAME)
     while True:
         try:
-            commands = poll_commands(SERVER_URL, HOSTNAME)
-            if commands:
-                for cmd in commands:
-                    logger.info("received command: %s", cmd)
-                    result = execute_command(cmd)
-                    try:
-                        post_report(SERVER_URL, HOSTNAME, cmd.get("id"), result)
-                    except Exception as e:
-                        logger.exception("failed to post report: %s", e)
-            time.sleep(POLL_INTERVAL)
-        except Exception as e:
-            logger.exception("command loop error: %s", e)
-            time.sleep(5)
+            cmds = client.poll_commands(cfg.host)
+            items = cmds.get("items", []) if isinstance(cmds, dict) else (cmds or [])
+            if not items:
+                time.sleep(cfg.commands_poll_seconds)
+                continue
 
-# --------------------------------------------------------------------
+            for cmd in items:
+                try:
+                    command_id = cmd.get("id") or cmd.get("command_id")
+                    action = cmd.get("action")
+                    args = cmd.get("args") or {}
+                    if not command_id or not action:
+                        continue
+
+                    logging.info("CMD received id=%s action=%s", command_id, action)
+                    result = execute_playbook(cfg, action, args)
+
+                    report = {
+                        "host": cfg.host,
+                        "action": action,
+                        "ok": bool(result.get("ok")),
+                        "result": result,
+                        "reported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                    try:
+                        client.report_command(command_id, report)
+                        logging.info("CMD reported id=%s ok=%s", command_id, report["ok"])
+                    except Exception:
+                        logging.exception("report_command failed")
+                except Exception:
+                    logging.exception("Error handling command")
+        except Exception:
+            logging.exception("poll_commands failed")
+
+        time.sleep(cfg.commands_poll_seconds)
+
+
+# -----------------------------
 # Main
-# --------------------------------------------------------------------
-if __name__ == "__main__":
-    logger.info("starting agent. Server: %s Host: %s", SERVER_URL, HOSTNAME)
-    t1 = threading.Thread(target=detection_loop, daemon=True, name="detection_loop")
-    t2 = threading.Thread(target=command_loop, daemon=True, name="command_loop")
-    t1.start(); t2.start()
+# -----------------------------
+
+def main() -> int:
+    base = Path(__file__).resolve().parent
+    cfg_path = base / "config.json"
+    cfg = AgentConfig.from_file(cfg_path)
+
+    setup_logging(os.environ.get("SOAR_LOG_LEVEL", "INFO"))
+    logging.info("Agent starting host=%s backend=%s", cfg.host, cfg.backend_url)
+
+    if cfg.ui_log_url:
+        try:
+            h = _SafeHTTPLogHandler(cfg.ui_log_url, api_key=cfg.api_key)
+            h.setLevel(logging.INFO)
+            h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            logging.getLogger().addHandler(h)
+            logging.info("UI log streaming enabled -> %s", cfg.ui_log_url)
+        except Exception as e:
+            logging.warning("UI log streaming init failed: %s", e)
+
+    reader = _construct_reader(cfg)
+    detectors = _init_detectors(cfg)
+    client = _make_client(cfg)
+
+    t1 = threading.Thread(target=detection_loop, name="detection_loop", args=(cfg, reader, detectors, client), daemon=True)
+    t2 = threading.Thread(target=commands_loop, name="commands_loop", args=(cfg, client), daemon=True)
+    t1.start()
+    t2.start()
+
     try:
         while True:
-            time.sleep(1)
+            time.sleep(1.0)
     except KeyboardInterrupt:
-        logger.info("exiting")
-        sys.exit(0)
+        logging.info("Agent stopping (Ctrl+C)")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

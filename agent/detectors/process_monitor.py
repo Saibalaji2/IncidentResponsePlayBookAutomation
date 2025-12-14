@@ -1,100 +1,153 @@
 # agent/detectors/process_monitor.py
-"""
-Process monitor detector.
-Raises alerts when:
- - Process image runs from TEMP / AppData (common malware staging)
- - Parent process is in suspicious_parents list (config)
- - Process creates network connections AND parent is suspicious (optional)
-"""
-
+from __future__ import annotations
 import os
+import re
+import time
 import logging
+from typing import Any, Dict, List, Optional
 
-LOG = logging.getLogger("agent.detectors.process_monitor")
-LOG.setLevel(logging.DEBUG)
+from agent.utils.seen_cache import is_seen, mark_seen
 
-def _parse_sysmon_data(ev):
-    # return ev['data'] if present, else try to parse xml for useful Data tags
-    data = ev.get("data") or {}
-    if data:
-        return data
-    xml = ev.get("xml") or ""
+log = logging.getLogger("agent.process_monitor")
+
+
+def _extract_sysmon_field(xml: str, field_name: str) -> str:
     if not xml:
-        return {}
-    # lightweight xml parsing to extract <Data Name='X'>value</Data>
-    out = {}
+        return ""
+    pattern = rf"<Data\s+Name=[\"']{re.escape(field_name)}[\"']>(.*?)</Data>"
+    m = re.search(pattern, xml, flags=re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ""
+    v = m.group(1)
+    v = (
+        v.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", '"')
+        .replace("&apos;", "'")
+    )
+    return v.strip()
+
+
+def _norm(p: str) -> str:
     try:
-        import re
-        for m in re.finditer(r"<Data Name='([^']+)'>(.*?)</Data>", xml, flags=re.DOTALL):
-            k = m.group(1)
-            v = m.group(2)
-            out[k] = v
+        return os.path.normcase(os.path.normpath(p))
     except Exception:
-        LOG.debug("xml parse fallback failed")
-    return out
+        return p or ""
+
+
+def _base(p: str) -> str:
+    try:
+        return os.path.basename(p).lower()
+    except Exception:
+        return ""
+
 
 class ProcessMonitorDetector:
-    def __init__(self, suspicious_parents=None):
-        if suspicious_parents is None:
-            suspicious_parents = []
-        self.suspicious_parents = [p.lower() for p in suspicious_parents]
+    """
+    Sysmon Event ID 1 (ProcessCreate)
 
-    def _in_temp_appdata(self, path):
-        if not path:
-            return False
-        p = path.lower()
-        return ("\\temp\\" in p) or ("\\appdata\\" in p)
+    Alerts when a process executes from TEMP/AppData (common malware behavior),
+    while suppressing known benign processes.
+    """
 
-    def process_event(self, ev):
-        alerts = []
+    def __init__(
+        self,
+        allowlist_process_names: Optional[List[str]] = None,
+        suspicious_parents: Optional[List[str]] = None,
+        cooldown_seconds: int = 600,
+        debug: bool = False,
+    ) -> None:
+        self.cooldown_seconds = int(cooldown_seconds)
+        self.debug = bool(debug)
+
+        self.allowlist_process_names = [x.lower() for x in (allowlist_process_names or [
+            "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe",
+            "explorer.exe",
+            "teams.exe", "discord.exe", "slack.exe",
+            "onedrive.exe",
+        ])]
+
+        # if parent is suspicious, score increases
+        self.suspicious_parents = [x.lower() for x in (suspicious_parents or [
+            "powershell.exe", "pwsh.exe",
+            "cmd.exe",
+            "wscript.exe", "cscript.exe",
+            "mshta.exe",
+        ])]
+
+    def _dbg(self, msg: str) -> None:
+        if self.debug:
+            log.info("[PROC][DBG] %s", msg)
+
+    def detect(self, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         try:
-            ev_id = int(ev.get("event_id") or ev.get("EventID") or 0)
-            data = _parse_sysmon_data(ev)
-            LOG.debug("[procmon][CALL] event_id= %s source= %s", ev_id, ev.get("source"))
+            if str(event.get("source", "")).lower() != "sysmon":
+                return []
+            if str(event.get("event_id", "")).strip() != "1":
+                return []
 
-            if ev_id not in (1, 5, 11):  # ProcessCreate=1, ProcessTerminate=5, FileCreate=11 (we still check)
-                LOG.debug("[procmon][SKIP] event_id=%s", ev_id)
-                return alerts
+            xml = event.get("xml", "") or ""
+            image = _extract_sysmon_field(xml, "Image")
+            parent = _extract_sysmon_field(xml, "ParentImage")
+            cmdline = _extract_sysmon_field(xml, "CommandLine")
 
-            image = data.get("Image") or data.get("image") or ""
-            parent = data.get("ParentImage") or data.get("ParentImage".lower()) or data.get("ParentImage")
-            parent = parent or data.get("ParentImage") or data.get("ParentImage")
-            parent = parent or data.get("ParentImage")
-            parent = parent or data.get("ParentImage")
-            parent = data.get("ParentImage") or data.get("ParentImage")
-            # normalize
-            image = (image or "").strip()
-            parent = (parent or "").strip()
+            image_n = _norm(image)
+            parent_n = _norm(parent)
+            img_bn = _base(image_n)
+            par_bn = _base(parent_n)
 
-            LOG.debug("[procmon][DATA] image=%s parent=%s", image, parent)
+            if not image_n:
+                return []
 
-            suspicious_parent = any(sp in (parent or "").lower() for sp in self.suspicious_parents)
-            in_temp = self._in_temp_appdata(image)
+            # allowlist common benign process names
+            if img_bn in self.allowlist_process_names:
+                return []
 
-            # rule: new process in temp/appdata -> alert (file create/process create)
-            if in_temp and ev_id in (1, 11):
-                alert = {
-                    "alert_id": f"proc_susp_temp_{int(time.time())}",
-                    "type": "suspicious_process",
-                    "severity": "high",
-                    "description": f"Process executing from temp/appdata: {image}",
-                    "evidence": {"image": image, "parent": parent, "event_id": ev_id, "data": data}
-                }
-                alerts.append(alert)
-            # rule: suspicious parent spawning child
-            elif suspicious_parent and ev_id == 1:
-                alert = {
-                    "alert_id": f"proc_susp_parent_{int(time.time())}",
-                    "type": "suspicious_process",
-                    "severity": "medium",
-                    "description": f"Child process {image} spawned by suspicious parent {parent}",
-                    "evidence": {"image": image, "parent": parent, "data": data}
-                }
-                alerts.append(alert)
+            # rule: execution from TEMP/AppData is suspicious
+            is_temp_exec = (
+                r"\appdata\local\temp" in image_n
+                or r"\appdata\roaming" in image_n
+                or r"\appdata\local" in image_n
+            )
+            if not is_temp_exec:
+                return []
 
-        except Exception:
-            LOG.exception("process monitor error")
-        return alerts
+            # dedupe by (image path + parent name)
+            sig = f"proctemp:{image_n}|{par_bn}"
+            if is_seen(sig, ttl_seconds=self.cooldown_seconds):
+                return []
+            mark_seen(sig)
 
-# we use time here
-import time
+            score = 60
+            severity = "medium"
+            if par_bn in self.suspicious_parents:
+                score = 75
+                severity = "high"
+
+            rid = event.get("record_id")
+            rid_part = str(rid) if rid else str(int(time.time() * 1000))
+            alert_id = f"proc_susp_temp_{rid_part}"
+
+            self._dbg(f"ALERT image={image_n} parent={parent_n}")
+
+            return [{
+                "alert_id": alert_id,
+                "type": "suspicious_process",
+                "severity": severity,
+                "score": score,
+                "description": f"Process executed from user-writable location: {image} (parent={parent or 'unknown'})",
+                "evidence": {
+                    "image": image,
+                    "parent": parent,
+                    "cmdline": cmdline,
+                    "record_id": rid,
+                    "detected_at": event.get("timecreated") or "",
+                },
+                "source": "sysmon",
+                "event_id": "1",
+            }]
+
+        except Exception as e:
+            log.exception("ProcessMonitorDetector failed: %s", e)
+            return []

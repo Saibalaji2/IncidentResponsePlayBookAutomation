@@ -1,7 +1,7 @@
 ﻿# server/routers/approve.py
 from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
-from server.core.token_utils import verify_token
+from server.core.tokens import verify_token
 from server.core.datastore import token_used, mark_token_used, add_command
 from server.services.command_builder import build_command_for_approval
 from server.core.case_manager import add_action_to_case

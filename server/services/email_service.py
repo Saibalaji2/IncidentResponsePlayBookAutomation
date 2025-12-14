@@ -1,120 +1,167 @@
 ﻿# server/services/email_service.py
+from __future__ import annotations
+
 import os
-from pathlib import Path
 import smtplib
-from email.message import EmailMessage
-from string import Template
-import urllib.parse
-import re
-
-TEMPLATE_PATH = Path(__file__).parent.parent / "templates" / "approve_email.html"
-
-# SMTP static settings (you said you don't use .env)
-SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 587
-SMTP_USER = "balaji2375n@gmail.com"
-SMTP_PASS = "jkmimardrlxxlnou"
-SMTP_FROM = "balaji2375n@gmail.com"
-
-# Use localhost in emailed link (user will copy/paste on server)
-APPROVE_HOST = "127.0.0.1"
-APPROVE_PORT = 8000
+import socket
+import ssl
+import time
+import traceback
+from dataclasses import dataclass
+from email.mime.text import MIMEText
+from typing import Optional, Tuple
 
 
-def _render_template_text(host, alert, token):
+@dataclass
+class EmailDebugResult:
+    ok: bool
+    message: str
+    detail: str = ""
+
+
+class EmailService:
     """
-    Render HTML template supporting:
-      - Jinja-style {{ var }}
-      - string.Template $var
-      - fallback sample HTML
-    Returns (html, approve_url).
+    SMTP email sender with very verbose debug.
+    You said you do NOT want .env usage, so credentials are hardcoded here.
+
+    NOTE: For Gmail:
+      - Port 587 = STARTTLS (recommended)
+      - Port 465 = SSL
+      - You must use an App Password (which you already are).
     """
-    if TEMPLATE_PATH.exists():
-        tpl_text = TEMPLATE_PATH.read_text(encoding="utf-8")
-    else:
-        tpl_text = """
-        <html>
-          <body style="font-family: Arial, sans-serif; font-size: 15px;">
-            <h3>SOAR Alert — Approval Required</h3>
-            <p><b>Host:</b> $host</p>
-            <p><b>Type:</b> $approve_url</p>
-            <p><b>Summary:</b> $desc</p>
 
-            <p>
-              <a href="$approve_url"
-                 style="display:inline-block;padding:12px 18px;background:#007BFF;color:white;text-decoration:none;border-radius:6px;font-size:16px;">
-                 YES — Run Playbook
-              </a>
-            </p>
+    def __init__(self) -> None:
+        # ---- YOUR CONFIG ----
+        self.host = "smtp.gmail.com"
+        self.port = int(os.getenv("SMTP_PORT", "587"))  # keep env override if you want, else 587
+        self.user = "balaji2375n@gmail.com"
+        self.password = "jkmimardrlxxlnou"  # gmail app password
+        self.mail_from = "balaji2375n@gmail.com"
+        self.mail_to = "balaji2375n@gmail.com"
 
-            <p>If the button doesn't work, copy & paste this URL into a browser on the server machine:</p>
-            <p><code>$approve_url</code></p>
-          </body>
-        </html>
+        # Debug toggles
+        self.smtp_debug = True  # prints smtplib protocol debug
+        self.print_config_on_send = True
+
+    def configured(self) -> bool:
+        return all([self.host, self.port, self.user, self.password, self.mail_from, self.mail_to])
+
+    def _safe(self, s: str, keep: int = 3) -> str:
+        if not s:
+            return ""
+        if len(s) <= keep:
+            return "*" * len(s)
+        return s[:keep] + "*" * (len(s) - keep)
+
+    def send_approval_email(
+        self,
+        subject: str,
+        body: str,
+        *,
+        timeout_seconds: int = 12
+    ) -> Tuple[bool, str]:
+        """
+        Returns (ok, message). Never raises to caller.
+        message includes reason for failure / debug hints.
         """
 
-    # prepare values
-    vals = {
-        "host": host or "UNKNOWN",
-        "atype": (alert or {}).get("type", "unknown"),
-        "desc": (alert or {}).get("description", (alert or {}).get("evidence", {}).get("msg", "")),
-    }
+        t0 = time.time()
 
-    # build approve url (url-encode token)
-    safe_token = urllib.parse.quote_plus(token or "")
-    approve_url = f"http://{APPROVE_HOST}:{APPROVE_PORT}/approve?token={safe_token}"
-    vals["approve_url"] = approve_url
-    vals["token"] = safe_token
+        if not self.configured():
+            return False, "email_not_configured"
 
-    # If template uses Jinja-like {{ var }}, replace those first
-    if "{{" in tpl_text and "}}" in tpl_text:
-        def jinja_replace(match):
-            key = match.group(1).strip()
-            return vals.get(key, "")
-
-        html = re.sub(r"\{\{\s*([^}]+)\s*\}\}", lambda m: jinja_replace(m), tpl_text)
-    else:
-        # fallback to string.Template substitution for $var placeholders
         try:
-            html = Template(tpl_text).substitute(vals)
-        except Exception:
-            # if substitution fails, do a simple replace for known keys as last resort
-            html = tpl_text
-            for k, v in vals.items():
-                html = html.replace(f"${k}", str(v)).replace("{" + k + "}", str(v))
+            if self.print_config_on_send:
+                print(
+                    "[EMAIL][CFG]",
+                    {
+                        "host": self.host,
+                        "port": self.port,
+                        "user": self.user,
+                        "pass": self._safe(self.password, 2),
+                        "from": self.mail_from,
+                        "to": self.mail_to,
+                        "timeout": timeout_seconds,
+                    },
+                    flush=True,
+                )
 
-    return html, approve_url
+            # Basic DNS check (helps diagnose weird env issues)
+            try:
+                ip = socket.gethostbyname(self.host)
+                print(f"[EMAIL][DNS] {self.host} -> {ip}", flush=True)
+            except Exception as e:
+                print(f"[EMAIL][DNS][WARN] failed: {type(e).__name__}: {e}", flush=True)
 
+            msg = MIMEText(body, "plain", "utf-8")
+            msg["Subject"] = subject
+            msg["From"] = self.mail_from
+            msg["To"] = self.mail_to
 
-def send_approval_email(to_address: str = None, host: str = None, alert: dict = None, token: str = None):
-    """
-    Send approval email. Defaults recipient to SMTP_FROM if to_address missing.
-    """
-    to_addr = to_address or SMTP_FROM
+            # Gmail 587 STARTTLS
+            if self.port == 587:
+                with smtplib.SMTP(self.host, self.port, timeout=timeout_seconds) as server:
+                    if self.smtp_debug:
+                        server.set_debuglevel(1)  # protocol debug
+                    print("[EMAIL] connected (587) -> issuing EHLO", flush=True)
+                    server.ehlo()
 
-    html, approve_url = _render_template_text(host, alert or {}, token or "")
+                    print("[EMAIL] starting STARTTLS", flush=True)
+                    server.starttls(context=ssl.create_default_context())
+                    server.ehlo()
 
-    msg = EmailMessage()
-    msg["Subject"] = f"[SOAR] Approval required for host {host or 'unknown'}"
-    msg["From"] = SMTP_FROM
-    msg["To"] = to_addr
-    msg.set_content("This email contains HTML. If the button doesn't work, copy & paste the URL below into a browser on the server machine.")
-    msg.add_alternative(html, subtype="html")
+                    print("[EMAIL] logging in", flush=True)
+                    server.login(self.user, self.password)
 
-    # helpful logs
-    print("[email_service] Sending approval email to:", to_addr)
-    print("[email_service] Approval URL (copy/paste into server browser):", approve_url)
+                    print("[EMAIL] sending", flush=True)
+                    server.sendmail(self.mail_from, [self.mail_to], msg.as_string())
 
-    try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
-            if SMTP_USER and SMTP_PASS:
-                smtp.login(SMTP_USER, SMTP_PASS)
-            smtp.send_message(msg)
-        print("[email_service] Email successfully sent to", to_addr)
-        return True
-    except Exception as e:
-        print("[email_service] ERROR sending email:", repr(e))
-        return False
+                dt = time.time() - t0
+                print(f"[EMAIL] sent via STARTTLS:587 in {dt:.2f}s", flush=True)
+                return True, "sent_tls_587"
+
+            # Gmail 465 SSL
+            if self.port == 465:
+                context = ssl.create_default_context()
+                with smtplib.SMTP_SSL(self.host, self.port, timeout=timeout_seconds, context=context) as server:
+                    if self.smtp_debug:
+                        server.set_debuglevel(1)
+                    print("[EMAIL] connected (465 SSL) -> logging in", flush=True)
+                    server.login(self.user, self.password)
+
+                    print("[EMAIL] sending", flush=True)
+                    server.sendmail(self.mail_from, [self.mail_to], msg.as_string())
+
+                dt = time.time() - t0
+                print(f"[EMAIL] sent via SSL:465 in {dt:.2f}s", flush=True)
+                return True, "sent_ssl_465"
+
+            # Generic fallback
+            with smtplib.SMTP(self.host, self.port, timeout=timeout_seconds) as server:
+                if self.smtp_debug:
+                    server.set_debuglevel(1)
+                server.ehlo()
+                try:
+                    server.starttls(context=ssl.create_default_context())
+                    server.ehlo()
+                except Exception:
+                    print("[EMAIL][WARN] STARTTLS failed, continuing without TLS", flush=True)
+                server.login(self.user, self.password)
+                server.sendmail(self.mail_from, [self.mail_to], msg.as_string())
+
+            dt = time.time() - t0
+            print(f"[EMAIL] sent via generic SMTP in {dt:.2f}s", flush=True)
+            return True, "sent_generic"
+
+        except smtplib.SMTPAuthenticationError as e:
+            print("[EMAIL][ERR] SMTPAuthenticationError", flush=True)
+            print(traceback.format_exc(), flush=True)
+            return False, "send_failed:SMTPAuthenticationError"
+        except (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, TimeoutError) as e:
+            print("[EMAIL][ERR] connection/timeout", flush=True)
+            print(traceback.format_exc(), flush=True)
+            return False, f"send_failed:{type(e).__name__}"
+        except Exception as e:
+            print("[EMAIL][ERR] unexpected", flush=True)
+            print(traceback.format_exc(), flush=True)
+            return False, f"send_failed:{type(e).__name__}"

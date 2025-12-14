@@ -10,9 +10,36 @@
       "threshold": 10
     },
     "process_monitor": {
-      "suspicious_parents": ["winword.exe","excel.exe","outlook.exe"]
+      "suspicious_parents": [
+        "winword.exe",
+        "excel.exe",
+        "outlook.exe"
+      ]
     }
   },
   "playbook_path": "agent/playbooks",
-  "agent_api_key": "change_me_agent_key"
+  "agent_api_key": "change_me_agent_key",
+  "false_positive_reduction": {
+    "correlation_ttl_seconds": 3600,
+    "min_score_to_send": 0,
+    "drop_low_risk_file_exts": true,
+    "enable_network_detector": false,
+    "allowlist_process_names": [
+      "chrome.exe",
+      "msedge.exe",
+      "brave.exe",
+      "firefox.exe",
+      "python.exe",
+      "pythonw.exe",
+      "node.exe",
+      "code.exe",
+      "teams.exe",
+      "slack.exe",
+      "discord.exe",
+      "winword.exe",
+      "excel.exe",
+      "powerpnt.exe",
+      "outlook.exe"
+    ]
+  }
 }
